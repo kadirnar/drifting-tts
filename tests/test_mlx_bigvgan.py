@@ -35,7 +35,8 @@ TINY_BASE = {"num_mels": 100, "upsample_rates": [8, 2], "upsample_kernel_sizes":
 
 @pytest.fixture(autouse=True)
 def _cpu():
-    mx.set_default_device(mx.cpu)
+    with mx.stream(mx.cpu):
+        yield
 
 
 def _random_torch_bigvgan(hparams: dict):
@@ -218,14 +219,23 @@ def test_fused_activations_flag_is_a_no_op_without_metal():
         np.testing.assert_array_equal(np.array(model(mel)), before)
 
 
-@pytest.mark.skipif(not fused_activation_available(), reason="needs a Metal GPU (Apple silicon)")
-@pytest.mark.parametrize("t", [1, 2, 7, 300])
-def test_fused_activation_kernel_matches_polyphase(t):
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs a Metal GPU (Apple silicon)")
+@pytest.mark.parametrize("t, channels",
+                         [(1, 1), (1, 48), (2, 48), (7, 48), (15, 5), (16, 16), (17, 19), (300, 48)])
+def test_fused_activation_kernel_matches_polyphase(t, channels):
+    # Override the CPU fixture. Otherwise Activation1d silently chooses the
+    # polyphase path for both passes through the tiny generator.
+    with mx.stream(mx.gpu):
+        assert fused_activation_available()
+        _check_fused_activation(t, channels)
+
+
+def _check_fused_activation(t, channels):
     rng = np.random.default_rng(t)
-    act = Activation1d(48)
-    act.act.update({"alpha": mx.array(rng.normal(size=48) * 0.5, dtype=mx.float32),
-                    "beta": mx.array(rng.normal(size=48) * 0.5, dtype=mx.float32)})
-    x = mx.array(rng.normal(size=(2, t, 48)).astype(np.float32) * 2)
+    act = Activation1d(channels)
+    act.act.update({"alpha": mx.array(rng.normal(size=channels) * 0.5, dtype=mx.float32),
+                    "beta": mx.array(rng.normal(size=channels) * 0.5, dtype=mx.float32)})
+    x = mx.array(rng.normal(size=(2, t, channels)).astype(np.float32) * 2)
     ref = np.array(act(x))
     np.testing.assert_allclose(np.array(fused_activation(x, *act.act.coefficients())), ref, atol=1e-5)
     mel = mx.random.normal((1, 100, 9), key=mx.random.key(5))

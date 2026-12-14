@@ -84,29 +84,39 @@ def _floats(name: str, values) -> str:
     return f"constant float {name}[{len(values)}] = {{{', '.join(f'{float(v):.9g}f' for v in values)}}};"
 
 
-# The same activation as one Metal kernel (opt-in, needs validation on a Mac): output t of channel c is
-# sum_k F[k] * snake(u[clamp(2t + k - 5)]) over the 2x upsampled signal u, whose even / odd samples are 6-tap filters
-# of the edge-padded input. Each thread recomputes the 12 upsampled values it needs instead of materialising the 2x
-# signal and its padded phases, so the input is read and the output written once.
 _ACTIVATION_HEADER = "\n".join([_floats("UP_EVEN", _UP_EVEN), _floats("UP_ODD", _UP_ODD), _floats("DOWN_F", _F)])
+# Each 16-frame tile uses 2 * 16 + (12 - 2) = 42 distinct upsampled
+# positions. Share their filtered Snake values across output frames.
+# At the edges clamp the upsampled index before finding the six input taps.
 _ACTIVATION_SOURCE = """
-    uint c = thread_position_in_grid.x, t = thread_position_in_grid.y, b = thread_position_in_grid.z;
+    int c = int(thread_position_in_grid.x), b = int(thread_position_in_grid.z);
+    int col = int(thread_position_in_threadgroup.x), row = int(thread_position_in_threadgroup.y);
+    int t0 = 16 * int(threadgroup_position_in_grid.y);
     int n = x_shape[1], ch = x_shape[2];
-    if ((int)c >= ch || (int)t >= n) return;
-    const device T* xb = x + (size_t)b * n * ch + c;
-    float a = alpha[c], ib = inv_beta[c], acc = 0.0f;
-    for (int k = 0; k < 12; ++k) {
-        int m = clamp(2 * (int)t + k - 5, 0, 2 * n - 1), j = m >> 1;
-        float u = 0.0f;
-        if (m & 1) {
-            for (int r = 0; r < 6; ++r) u += UP_ODD[r] * (float)xb[(size_t)clamp(j + r - 2, 0, n - 1) * ch];
-        } else {
-            for (int r = 0; r < 6; ++r) u += UP_EVEN[r] * (float)xb[(size_t)clamp(j + r - 3, 0, n - 1) * ch];
+    threadgroup float activated[42 * 16];
+    if (c < ch) {
+        auto xb = x + (size_t)b * n * ch + c;
+        float a = alpha[c], ib = inv_beta[c];
+        for (int i = row; i < 42; i += 16) {
+            int m = clamp(2 * t0 + i - 5, 0, 2 * n - 1), j = m >> 1;
+            float u = 0.0f;
+            if (m & 1) {
+                for (int r = 0; r < 6; ++r) u += UP_ODD[r] * (float)xb[(size_t)clamp(j + r - 2, 0, n - 1) * ch];
+            } else {
+                for (int r = 0; r < 6; ++r) u += UP_EVEN[r] * (float)xb[(size_t)clamp(j + r - 3, 0, n - 1) * ch];
+            }
+            float s = metal::precise::sin(u * a);
+            activated[i * 16 + col] = u + ib * s * s;
         }
-        float s = metal::precise::sin(u * a);
-        acc += DOWN_F[k] * (u + ib * s * s);
     }
-    out[((size_t)b * n + t) * ch + c] = (T)acc;
+    // All threads reach the barrier, including the last partial tile.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int t = t0 + row;
+    if (c < ch && t < n) {
+        float acc = 0.0f;
+        for (int k = 0; k < 12; ++k) acc += DOWN_F[k] * activated[(2 * row + k) * 16 + col];
+        out[((size_t)b * n + t) * ch + c] = (T)acc;
+    }
 """
 _activation_kernel = None
 
@@ -125,7 +135,8 @@ def fused_activation(x: mx.array, alpha: mx.array, inv_beta: mx.array) -> mx.arr
                                                   header=_ACTIVATION_HEADER)
     b, t, c = x.shape
     return _activation_kernel(inputs=[x, alpha.astype(mx.float32), inv_beta.astype(mx.float32)],
-                              template=[("T", x.dtype)], grid=(c, t, b), threadgroup=(min(c, 32), min(t, 8), 1),
+                              template=[("T", x.dtype)], grid=((c + 15) // 16 * 16, (t + 15) // 16 * 16, b),
+                              threadgroup=(16, 16, 1),
                               output_shapes=[x.shape], output_dtypes=[x.dtype])[0]
 
 
